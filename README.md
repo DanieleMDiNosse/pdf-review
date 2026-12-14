@@ -14,6 +14,12 @@ Alternatively, open `hermes://plugin/install?repo=DanieleMDiNosse/pdf-review&ena
 
 This is an independent plugin, **not** an official Marketplace listing. The catalog check flags three dynamic imports in bundled PDF.js. No Hermes core patch or default viewer override is used.
 
+## Get release notifications
+
+Sign in to GitHub and open the [Review PDF repository](https://github.com/DanieleMDiNosse/pdf-review). Select **Watch → Custom**, check only **Releases**, then click **Apply**. If you already watch the repository, open **Unwatch → Custom** to change your preferences.
+
+GitHub will notify you when a new release is published. Choose where to receive alerts in your [notification settings](https://github.com/settings/notifications). Updates are not installed automatically. You can also [check the latest release](https://github.com/DanieleMDiNosse/pdf-review/releases/latest) without signing in.
+
 ## Open a PDF from chat
 
 Ask the assistant to put this directive on a line of its own **outside a code block**, replacing the example with the absolute path of your PDF:
