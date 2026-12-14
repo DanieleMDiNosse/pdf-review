@@ -1,0 +1,13 @@
+node_modules/
+dist/
+evidence*/
+*.log
+*.zip
+*.aux
+*.out
+*.toc
+*.synctex.gz
+.env*
+.DS_Store
+test-results/
+playwright-report/

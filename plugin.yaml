@@ -1,0 +1,5 @@
+name: pdf-review
+version: "1.4.0"
+description: Review local PDF documents and send annotated selections to Hermes for LaTeX revisions.
+author: DanieleMDiNosse
+license: Apache-2.0

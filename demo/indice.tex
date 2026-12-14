@@ -1,0 +1,23 @@
+\documentclass[openany]{report}
+\usepackage[paperwidth=15cm,paperheight=23cm,margin=17mm]{geometry}
+\usepackage[hidelinks,linktoc=all]{hyperref}
+\renewcommand{\contentsname}{Indice}
+\begin{document}
+\tableofcontents
+\chapter{Introduzione}
+\hyperref[sec:risultati]{Vai ai risultati}. Si veda la figura~\ref{fig:barra}.
+\section{Obiettivi}
+Testo del primo capitolo.
+\chapter{Metodo}
+\section{Campione}
+Descrizione del campione.
+\clearpage
+\section{Risultati}\label{sec:risultati}
+\subsection{Confronto}
+Risultati del confronto.
+\clearpage
+\begin{figure}[ht]
+\centering\rule{5cm}{1cm}
+\caption{Barra di prova}\label{fig:barra}
+\end{figure}
+\end{document}

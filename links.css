@@ -1,0 +1,63 @@
+.pdfrev .pr-reader,
+.pdfrev .pr-pages {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.pdfrev .pr-nav {
+  padding: 4px 10px;
+  gap: 6px;
+}
+.pdfrev .pr-nav button {
+  min-height: 24px;
+  font-size: 12px;
+  padding: 3px 8px;
+}
+.pdfrev .pr-index {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 4;
+  max-height: 85%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--card, Canvas);
+  color: var(--card-foreground, CanvasText);
+  border-bottom: 1px solid var(--edge);
+  box-shadow: 0 6px 12px #0002;
+  padding: 5px 0;
+}
+.pdfrev .pr-index button {
+  text-align: left;
+  display: block;
+  width: 100%;
+  border-radius: 0;
+  background: transparent;
+  padding: 7px 12px;
+  line-height: 1.35;
+}
+.pdfrev .pr-index button:hover:not(:disabled),
+.pdfrev .pr-index button:focus-visible {
+  background: var(--soft);
+  border-color: transparent;
+}
+.pdfrev .pr-over-link,
+.pdfrev .pr-over-link .textLayer :is(span, br) {
+  cursor: pointer;
+}
+.pdfrev button.pr-link {
+  pointer-events: none;
+  position: absolute;
+  min-height: 0;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: none;
+}
+.pdfrev button.pr-link.hot,
+.pdfrev button.pr-link:focus-visible {
+  background: #3187e52b;
+  box-shadow: 0 0 0 1px #1779cd88;
+}

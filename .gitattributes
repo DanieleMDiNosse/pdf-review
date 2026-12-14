@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.pdf binary
+*.png binary
+desktop/plugin.js -diff linguist-generated=true
