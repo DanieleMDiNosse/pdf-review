@@ -49,6 +49,28 @@ test('one handoff, stable numbers, screenshots and literal text', async () => {
   assert.equal(j.notes[1].screenshot, '/pic/3.png')
   assert.equal(j.notes[0].page, 2)
 })
+test('a range failure during the last attachment cancels the entire submission', async () => {
+  const lifetime = new AbortController()
+  const attachment = Promise.withResolvers(),
+    started = Promise.withResolvers()
+  let submissions = 0
+  const pending = deliver(
+    batch(),
+    () => true,
+    async (row) => {
+      if (row.id === 1) return '/pic/1.png'
+      started.resolve()
+      return attachment.promise
+    },
+    () => ++submissions,
+    lifetime.signal,
+  )
+  await started.promise
+  lifetime.abort()
+  attachment.resolve('/pic/3.png')
+  await assert.rejects(pending, /Sending stopped/)
+  assert.equal(submissions, 0)
+})
 test('focus lost or upload failed: no partial submission', async () => {
   let ok = true
   let count = 0

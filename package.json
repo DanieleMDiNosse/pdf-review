@@ -1,13 +1,13 @@
 {
   "name": "hermes-pdf-review",
   "private": true,
-  "version": "1.4.0",
+  "version": "1.5.0",
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/*.test.mjs && python3 -m unittest discover -s test -p test_reader.py",
     "desktop": "node test/desktop.cjs",
-    "verify": "npm test && npm run build && git diff --exit-code -- desktop"
+    "verify": "npm test && npm run build && git diff --exit-code -- desktop agent"
   },
   "dependencies": {
     "esbuild": "0.28.2",

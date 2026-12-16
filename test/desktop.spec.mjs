@@ -1,3 +1,4 @@
+import { illustrated } from './illustrated.mjs'
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url),
   __dirname = import.meta.dirname
@@ -23,10 +24,40 @@ test('PDF review, real desktop + gateway, isolated inference fixture', async () 
       replyForPrompt: () =>
         `Ready for review.\n\n::reviewpdf{path="${sandbox.root}/project/paper.pdf"}\n\n::reviewpdf{path="${sandbox.root}/project/../bad.pdf"}`,
     })
+  const large = Number(process.env.REVIEW_LARGE || 0)
   const orig = sandbox.hermesHome
   sandbox.hermesHome = path.join(sandbox.root, '.hermes')
   fs.renameSync(orig, sandbox.hermesHome)
   writeMockProviderConfig(sandbox.hermesHome, mock.url, undefined, 'gateway:\n  multiplex_profiles: false\n')
+  if (large) {
+    const backend = sandbox.hermesHome + '/plugins/pdf-review'
+    fs.mkdirSync(backend, { recursive: true })
+    for (const file of ['plugin.yaml', '__init__.py', 'pdf_reader.py'])
+      fs.copyFileSync((process.env.REVIEW_AGENT_DIR || home + '/agent') + '/' + file, backend + '/' + file)
+    if (process.env.REVIEW_MATRIX) {
+      // Record only byte counts at the sandbox boundary, never file paths or keys.
+      fs.appendFileSync(
+        backend + '/__init__.py',
+        `
+_original = Reader
+def instrument(ask):
+    reader = _original(ask)
+    def counted(params, **kwargs):
+        import os
+        if params.get('op') == 'read' and os.path.exists(__file__ + '.stop'):
+            return {'error':'Test read interrupted'}
+        result = reader(params, **kwargs)
+        if 'data' in result:
+            with open(__file__ + '.bytes', 'a', encoding='ascii') as f:
+                print(params['end'] - params['begin'], file=f)
+        return result
+    return counted
+Reader = instrument
+`,
+      )
+    }
+    fs.appendFileSync(sandbox.hermesHome + '/config.yaml', '\nplugins:\n  enabled: [pdf-review]\n')
+  }
   writeEnvFile(sandbox.hermesHome)
   const env = fx.buildAppEnv(sandbox, { HERMES_DISABLE_LAZY_INSTALLS: '1' })
   const { app, page: p } = await fx.launchDesktop(env)
@@ -44,10 +75,31 @@ test('PDF review, real desktop + gateway, isolated inference fixture', async () 
   fs.mkdirSync(dir)
   const tex = dir + '/paper.tex'
   fs.copyFileSync(home + '/demo/paper.tex', tex)
+  if (large) {
+    // Include a real uncompressed embedded stream without changing page geometry.
+    const fd = fs.openSync(dir + '/fixture.dat', 'w')
+    fs.ftruncateSync(fd, large * 1024 * 1024)
+    fs.closeSync(fd)
+    fs.writeFileSync(
+      tex,
+      fs.readFileSync(tex, 'utf8').replace(
+        '\\begin{document}',
+        String.raw`\begin{document}
+\immediate\pdfobj stream attr {/Type /EmbeddedFile} file {fixture.dat}
+\pdfcatalog{/Names << /EmbeddedFiles << /Names [(fixture.dat) << /Type /Filespec /F (fixture.dat) /EF << /F \the\pdflastobj\space 0 R >> >>] >> >>}`,
+      ),
+    )
+  }
   function compile() {
     execFileSync(
       'pdflatex',
-      ['-no-shell-escape', '-synctex=1', '-halt-on-error', '-interaction=batchmode', 'paper.tex'],
+      [
+        '-no-shell-escape',
+        '-synctex=1',
+        '-halt-on-error',
+        '-interaction=batchmode',
+        large ? '\\pdfcompresslevel=0\\input{paper.tex}' : 'paper.tex',
+      ],
       { cwd: dir },
     )
   }
@@ -55,7 +107,8 @@ test('PDF review, real desktop + gateway, isolated inference fixture', async () 
     btn = (name) => ui.getByRole('button', { name, exact: true }),
     click = (name) => btn(name).click({ timeout: 4500 })
 
-  p.on('pageerror', (e) => console.log('page error', e.message.slice(0, 200)))
+  const pageErrors = []
+  p.on('pageerror', (e) => pageErrors.push(e.message.slice(0, 200)))
   p.on('console', (m) => {
     if (/plugin|worker|pdfrev/i.test(m.text())) console.log('console', m.text().slice(0, 200))
   })
@@ -83,10 +136,16 @@ test('PDF review, real desktop + gateway, isolated inference fixture', async () 
     await app.evaluate(({ dialog }, dir) => {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] })
     }, dir)
+    const began = Date.now()
     await card.first().click()
     await expect(ui).toBeVisible()
     const text = ui.locator('.textLayer span').filter({ hasText: 'Valore' }).first()
     await expect(text).toBeVisible({ timeout: 10000 })
+    if (large) {
+      const size = fs.statSync(dir + '/paper.pdf').size
+      expect(size).toBeGreaterThanOrEqual(large * 1024 * 1024)
+      console.log('First page', large, size, Date.now() - began, 'ms')
+    }
     const drag = async (x, y, x2, y2) => {
       await p.mouse.move(x, y)
       await p.mouse.down()
@@ -128,7 +187,7 @@ test('PDF review, real desktop + gateway, isolated inference fixture', async () 
     await click('Area')
     async function area(msg) {
       const b = await second.locator('canvas').boundingBox()
-      await drag(b.x + b.width * 0.69, b.y + b.width * 0.32, b.x + b.width * 0.11, b.y + b.width * 0.19)
+      await drag(b.x + b.width * 0.69, b.y + b.width * 0.32, b.x + b.width * 0.11, b.y + b.width * 0.17)
       await save(msg)
     }
     await area('da cancellare')
@@ -142,6 +201,11 @@ test('PDF review, real desktop + gateway, isolated inference fixture', async () 
     await click('paper.pdf')
     await expect(ui).toContainText('Comments (2)')
     await expect(ui).toContainText('Riduci la larghezza')
+    if (large) {
+      await click('Reload')
+      await expect(ui).toContainText('PDF unchanged', { timeout: 20000 })
+      await expect(ui).toContainText('Comments (2)')
+    }
     await click('Next page')
     await expect(counter).toHaveValue('2')
     await expect(second.locator('.textLayer')).toContainText('Figura')
@@ -168,12 +232,17 @@ test('PDF review, real desktop + gateway, isolated inference fixture', async () 
     expect(prompt).toContain('Sostituisci 42')
     const data = JSON.parse(prompt.split('\n').find((l) => l.startsWith('{"pdf":')))
     expect(data.tex).toBe(tex)
+    expect(data.sha256).toBe(
+      execFileSync('sha256sum', [dir + '/paper.pdf'], { encoding: 'utf8' }).split(' ')[0],
+    )
     expect(data.notes.map((n) => n.id)).toEqual([1, 3])
     expect(data.notes[0].text).toContain('Valore')
     expect(data.notes[1].page).toBe(2)
     expect(prompt).not.toContain('da cancellare')
     for (const n of data.notes) {
       expect(n.pdf[0].length).toBe(4)
+      expect(n.boxes.length).toBe(n.pdf.length)
+      expect(n.boxes.flat().every((value) => value >= 0 && value <= 1)).toBe(true)
       const img = fs.readFileSync(n.screenshot)
       expect(img.subarray(1, 4).toString()).toBe('PNG')
       fs.copyFileSync(n.screenshot, out + '/' + n.id + '.png')
@@ -293,6 +362,133 @@ test('PDF review, real desktop + gateway, isolated inference fixture', async () 
     await card.first().click()
     await expect(ui.locator('[data-page="1"] .textLayer')).toContainText('definitivo: 43')
     await expect(ui).toHaveCount(1)
+    if (!large) {
+      // A Desktop-only install must say which extra component is needed,
+      // without silently opening a file or losing the existing document.
+      illustrated(dir + '/standalone.pdf', 20)
+      await click('Open')
+      await click('standalone.pdf')
+      await expect(ui).toContainText('Enable the Review PDF agent component', { timeout: 15000 })
+      await click('Back')
+      await expect(ui.locator('[data-page="1"] .textLayer')).toContainText('definitivo: 43')
+      console.log('Standalone fallback OK')
+    }
+    if (process.env.REVIEW_MATRIX) {
+      const log = sandbox.hermesHome + '/plugins/pdf-review/__init__.py.bytes'
+      const transferred = () =>
+        fs
+          .readFileSync(log, 'utf8')
+          .trim()
+          .split(/\s+/)
+          .reduce((a, b) => a + Number(b), 0)
+      const memory = () =>
+        app.evaluate(({ app }) =>
+          app
+            .getAppMetrics()
+            .filter((x) => x.type === 'Tab')
+            .reduce((n, x) => n + x.memory.workingSetSize, 0),
+        )
+      const measurements = []
+      for (const size of [5, 20, 50, 100, 250, 500]) {
+        const name = `test-${size}.pdf`,
+          dest = dir + '/' + name
+        const bytes = illustrated(dest, size)
+        await click('Open')
+        await expect(btn(name)).toBeVisible()
+        const atStart = transferred(),
+          started = Date.now()
+        await click(name)
+        const visible = async (n) => {
+          const box = ui.locator(`[data-page="${n}"]`)
+          await expect(box.locator('.textLayer')).toContainText(`Raster ${size} - sheet ${n}.`, {
+            timeout: 30000,
+          })
+          await expect
+            .poll(
+              () =>
+                box.locator('canvas').evaluate((canvas) => {
+                  const [r, g, b, a] = canvas
+                    .getContext('2d')
+                    .getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data
+                  return a === 255 && r === g && g === b && r >= 30 && r < 190
+                }),
+              { timeout: 30000 },
+            )
+            .toBe(true)
+        }
+        await visible(1)
+        const firstMs = Date.now() - started,
+          initial = transferred() - atStart
+        if (size > 16) {
+          expect(initial).toBeGreaterThan(0)
+          expect(initial).toBeLessThan(bytes / 2)
+        }
+        await counter.fill('24')
+        await counter.press('Enter')
+        await visible(24)
+        await click('Zoom in')
+        await expect(btn('125%')).toBeVisible()
+        await visible(24)
+        const row = {
+          size,
+          bytes,
+          firstMs,
+          initial,
+          afterJump: transferred() - atStart,
+          rendererKiB: await memory(),
+        }
+        expect(row.afterJump).toBeLessThan(bytes)
+        expect(row.afterJump).toBeGreaterThanOrEqual(initial)
+        if (size <= 16) expect(row.afterJump).toBe(0)
+        measurements.push(row)
+        fs.writeFileSync(out + '/matrix.json', JSON.stringify(measurements))
+        console.log('RESULT', JSON.stringify(row))
+      }
+      const proofDir = path.join(sandbox.userDataDir, 'plugin-files', 'data', 'pdf-review')
+      expect(fs.readdirSync(proofDir).filter((name) => name.startsWith('access-'))).toEqual([])
+      // Force one failure before a requested page is available. The next open
+      // must recover without closing the panel or choosing a new folder.
+      const stop = sandbox.hermesHome + '/plugins/pdf-review/__init__.py.stop'
+      fs.writeFileSync(stop, '')
+      await click('Open')
+      await click('test-20.pdf')
+      await expect(ui).toContainText('Test read interrupted', { timeout: 15000 })
+      fs.unlinkSync(stop)
+      await click('test-20.pdf')
+      await expect(ui.locator('[data-page="1"] .textLayer')).toContainText('Raster 20 - sheet 1.', {
+        timeout: 15000,
+      })
+      await click('Area')
+      const rect = await ui.locator('[data-page="1"] canvas').boundingBox()
+      await drag(rect.x + 45, rect.y + 110, rect.x + 170, rect.y + 164)
+      await save('Keep this comment after a reader failure')
+      await expect(btn('Send to chat')).toBeEnabled()
+      // Interrupt an uncached read with a comment still pending.
+      fs.writeFileSync(stop, '')
+      await counter.fill('16')
+      await counter.press('Enter')
+      await expect(ui).toContainText('Reload to retry.', { timeout: 15000 })
+      await expect(ui.locator('.pr-scroll')).toHaveCount(0)
+      await expect(btn('Send to chat')).toBeDisabled()
+      await expect(btn('Reload')).toBeEnabled()
+      fs.unlinkSync(stop)
+      await click('Reload')
+      await expect(ui).toContainText('PDF unchanged', { timeout: 15000 })
+      await expect(ui).toContainText('Keep this comment after a reader failure')
+      await expect(btn('Send to chat')).toBeEnabled()
+      // Unsent comments stay with their original file, never on a new version.
+      fs.copyFileSync(dir + '/test-50.pdf', dir + '/test-20.pdf')
+      await expect(ui).toContainText('A new PDF is available', { timeout: 15000 })
+      await expect(btn('Send to chat')).toBeDisabled()
+      await click('Reload')
+      await expect(ui).toContainText('PDF updated', { timeout: 15000 })
+      await expect(ui).toContainText('Comments (0)')
+      await click('Previous comments')
+      await expect(ui).toContainText('Keep this comment after a reader failure')
+      expect(mock.receivedPrompts.filter((s) => s.includes('Review PDF'))).toHaveLength(1)
+      console.log('Proof cleanup, interrupted reads, recovery and version guard OK')
+    }
+    expect(pageErrors).toEqual([])
     console.log('Chat directive, grant reuse, draft guard and panel reuse OK')
     console.log('Outline, TOC, hyperref, drag selection, area, back and figure OK')
   } catch (e) {

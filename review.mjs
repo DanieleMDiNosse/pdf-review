@@ -13,9 +13,9 @@ export function note(page, text, boxes, view) {
   return { page, text, boxes, pdf, rotation: view.rotation, viewBox: view.viewBox }
 }
 export const versionKey = (session, path, sha) => JSON.stringify([session, path, sha])
-export async function deliver(batch, valid, capture, submit) {
+export async function deliver(batch, valid, capture, submit, signal) {
   const guard = () => {
-    if (!valid()) throw Error('The chat or document changed. Sending stopped.')
+    if (signal?.aborted || !valid()) throw Error('The chat or document changed. Sending stopped.')
   }
   const notes = []
   for (const row of batch.notes) {

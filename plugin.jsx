@@ -1,7 +1,8 @@
 import { abs, legacyAbs, localPdf, resolveGrant, sameChat, makeInbox } from './chat.mjs'
 import { host, PALETTE_AREA, TRANSCRIPT_DIRECTIVE_AREA, useValue } from '@hermes/plugin-sdk'
 import { useEffect, useRef, useState } from 'react'
-import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist/build/pdf.mjs'
+import { grantBroker, rangedDocument } from './ranges.mjs'
+import { getDocument, GlobalWorkerOptions, PDFDataRangeTransport } from 'pdfjs-dist/build/pdf.mjs'
 import { Page, crop } from './page.jsx'
 import { versionKey, deliver } from './review.mjs'
 import baseCss from './style.css'
@@ -15,16 +16,91 @@ const ok = (r) => {
 }
 const stamp = (s) => `${s.mtimeMs}/${s.size}`
 
-async function snapshot(files, folder, path) {
+const broker = grantBroker()
+async function snapshot(files, folder, path, session) {
   const before = ok(await files.stat(folder.id, path))
   if (!before.exists) throw Error('PDF not found')
-  if (before.size > 16777216) throw Error('This PDF exceeds the 16 MiB limit in Hermes Desktop.')
+  if (before.size > 16 * 1024 * 1024) {
+    const { ready, owner, sid } = session
+    const route = (await host.profileRoutes()).find(
+      (r) => r.mode === 'local' && r.profile === owner.profile && r.connectionId === owner.connectionId,
+    )
+    if (!ready() || !route) throw Error('Large PDFs require the current local chat.')
+    const request = async (op, params) => {
+      const answer = await host.requestProfile(
+        route,
+        'plugin.pdf-review.document',
+        { session_id: sid, op, ...params },
+        60000,
+      )
+      if (!answer || answer.error) throw Error(answer?.error || 'Cannot read this PDF.')
+      return answer
+    }
+    const verify = async () => {
+      if (!ready()) throw Error('The active chat changed.')
+      const now = ok(await files.stat(folder.id, path))
+      if (!ready() || !now.exists || stamp(now) !== stamp(before))
+        throw Error('The PDF changed. Reload it to continue.')
+    }
+    const ticket = broker.issue(sid, async (challenge) => {
+      await verify()
+      const message = JSON.stringify([sid, ticket.request, folder.path, path, before.size])
+      const proof = new Uint8Array(
+        await crypto.subtle.digest('SHA-256', new TextEncoder().encode(message)),
+      ).toHex()
+      ok(await files.writeText('data', `access-${challenge}.txt`, proof, { exclusive: true }))
+      await verify()
+      return { folder: folder.path, path, size: before.size }
+    })
+    let info
+    try {
+      info = await request('open', { request: ticket.request })
+    } catch (e) {
+      if (e.message?.startsWith('Cannot verify')) throw e
+      throw Error(
+        `Enable the Review PDF agent component for this local profile and reload plugins. ${e.message}`,
+      )
+    } finally {
+      ticket.drop()
+    }
+    const { key, sha256: hash, size } = info
+    let closed = false
+    const close = () => {
+      if (!closed) {
+        closed = true
+        void request('close', { key }).catch(() => {})
+      }
+    }
+    try {
+      if (!key || !/^([a-f0-9]{64})$/.test(hash) || size !== before.size) throw Error('Invalid PDF snapshot.')
+      await verify()
+      const read = async (begin, end) => {
+        await verify()
+        const { data } = await request('read', { key, begin, end })
+        await verify()
+        return Uint8Array.fromBase64(data)
+      }
+      return {
+        hash,
+        stamp: stamp(before),
+        close,
+        source: async (fail) => {
+          // Confirm that the first read works before starting the PDF.js worker.
+          const first = await read(0, 128 * 1024)
+          return rangedDocument(PDFDataRangeTransport, size, read, fail, close, first)
+        },
+      }
+    } catch (e) {
+      close()
+      throw e
+    }
+  }
   const { url } = ok(await files.readDataUrl(folder.id, path)),
     bytes = Uint8Array.fromBase64(url.slice(url.indexOf(',') + 1))
   if (stamp(before) !== stamp(ok(await files.stat(folder.id, path))) || bytes.length !== before.size)
     throw Error('The file is being written. Please wait.')
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).toHex()
-  return { hash, bytes, stamp: stamp(before) }
+  return { hash, source: () => ({ data: bytes }), stamp: stamp(before) }
 }
 function Browse({ files, folder, mode, pick, cancel, error }) {
   const [folders, setFolders] = useState([]),
@@ -151,6 +227,7 @@ function Session({ ctx, owner, sid, scope, inbox }) {
     [zoom, scale] = useState(1),
     [area, draw] = useState(false),
     [changed, flag] = useState(false),
+    [invalid, setInvalid] = useState(false),
     [watchError, setWatchError] = useState('')
   const live = useRef(false),
     lock = useRef(false),
@@ -165,6 +242,7 @@ function Session({ ctx, owner, sid, scope, inbox }) {
     }
   }, [])
   const ready = () => live.current && state.focusedSessionId.get() === sid && identity() === scope
+  const capture = (folder, path) => snapshot(files, folder, path, { ready, owner, sid })
   function save(r, key = file.key) {
     setReview(r)
     storage.set(key, r)
@@ -181,39 +259,51 @@ function Session({ ctx, owner, sid, scope, inbox }) {
     lock.current = true
     load(true)
     error('')
-    let task
+    let task,
+      snap,
+      accepted = false
     try {
-      const snap = await snapshot(files, folder, path)
-      if (!live.current) return
-      if (refresh && file.hash === snap.hash) {
+      snap = await capture(folder, path)
+      if (!ready()) return
+      if (refresh && file.hash === snap.hash && !snap.close) {
         setFile({ ...file, stamp: snap.stamp })
         setWatchError('')
         flag(false)
         say('PDF unchanged')
         return
       }
+      const lifetime = new AbortController()
+      const stopped = Promise.withResolvers()
+      const source = await snap.source((e) => {
+        // Synchronous even while the last screenshot is still being attached.
+        lifetime.abort(e)
+        if (accepted) {
+          if (current.current === task && live.current) {
+            setInvalid(true)
+            error(e.message + ' Reload to retry.')
+            task.destroy().catch(() => {})
+          }
+        } else stopped.reject(e)
+      })
+      if (!ready()) return
       task = getDocument({
-        data: snap.bytes,
+        ...source,
         isEvalSupported: false,
         useWasm: false,
         useWorkerFetch: false,
         enableXfa: false,
         stopAtErrors: true,
       })
-      task.onPassword = () => {
-        error('This PDF is password-protected. Open an unlocked copy.')
-        task.destroy()
-        lock.current = false
-        load(false)
-      }
-      const doc = await task.promise,
-        first = (await doc.getPage(1)).getViewport({ scale: 1 })
+      task.onPassword = () => stopped.reject(Error('This PDF is password-protected. Open an unlocked copy.'))
+      const doc = await Promise.race([task.promise, stopped.promise]),
+        first = (await Promise.race([doc.getPage(1), stopped.promise])).getViewport({ scale: 1 })
       const full = abs(folder, path),
         legacy = legacyAbs(folder, path),
         key = versionKey(scope, full, snap.hash),
         paired = path.replace(/\.pdf$/i, '.tex')
       const tex = refresh ? review.tex : (await files.stat(folder.id, paired)).exists ? paired : ''
-      if (!live.current) {
+      lifetime.signal.throwIfAborted()
+      if (!ready()) {
         task.destroy()
         return
       }
@@ -223,7 +313,7 @@ function Session({ ctx, owner, sid, scope, inbox }) {
         return storage.get(canonical, null) ?? (canonical !== fallback ? storage.get(fallback, null) : null)
       }
       const historyKey = versionKey(scope, full, 'previous')
-      if (refresh && review.notes.length) {
+      if (refresh && file.hash !== snap.hash && review.notes.length) {
         const previousKey = storage.get(file.key, null)
           ? file.key
           : versionKey(scope, legacyAbs(file.folder, file.path), file.hash)
@@ -233,7 +323,7 @@ function Session({ ctx, owner, sid, scope, inbox }) {
       const past = last && last.hash !== snap.hash ? readVersion(last.hash, last.key) : null
       archive(past?.notes?.length ? { notes: past.notes, hash: last.hash } : null)
       toggleHistory(false)
-      const restored = readVersion(snap.hash) ?? {
+      const restored = (refresh && file.hash === snap.hash ? review : readVersion(snap.hash)) ?? {
         notes: [],
         next: 1,
         tex,
@@ -241,16 +331,18 @@ function Session({ ctx, owner, sid, scope, inbox }) {
       }
       current.current?.destroy()
       current.current = task
-      task = null
+      accepted = true
       setFile({
         folder,
         path,
         doc,
+        signal: lifetime.signal,
         key,
         firstRatio: first.height / first.width,
         hash: snap.hash,
         stamp: snap.stamp,
       })
+      setInvalid(false)
       setReview(restored)
       setWatchError('')
       write(null)
@@ -262,11 +354,19 @@ function Session({ ctx, owner, sid, scope, inbox }) {
         scale(1)
         draw(false)
       }
-      say(refresh ? 'PDF updated. Previous comments stay with the original version.' : '')
+      say(
+        refresh
+          ? file.hash === snap.hash
+            ? 'PDF unchanged'
+            : 'PDF updated. Previous comments stay with the original version.'
+          : '',
+      )
     } catch (e) {
-      task?.destroy()
+      if (!accepted) task?.destroy().catch(() => {})
       error(e.message)
+      if (refresh) setWatchError('Automatic checks paused. Reload to retry.')
     } finally {
+      if (!accepted) snap?.close?.()
       load(false)
       lock.current = false
     }
@@ -326,7 +426,7 @@ function Session({ ctx, owner, sid, scope, inbox }) {
     }
   }, [file, mode, draft, loading, changed, watchError, review, num])
   async function send() {
-    if (!ready() || lock.current) return
+    if (invalid || !ready() || lock.current) return
     lock.current = true
     load(true)
     error('')
@@ -339,7 +439,9 @@ function Session({ ctx, owner, sid, scope, inbox }) {
       if (!route) throw Error('Open a local chat to edit the source.')
       if (review.tex && !ok(await files.stat((review.texFolder || folder).id, review.tex)).exists)
         throw Error('Source not found. Choose the .tex file.')
-      if ((await snapshot(files, folder, path)).hash !== hash) {
+      const verified = await capture(folder, path)
+      verified.close?.()
+      if (verified.hash !== hash || verified.stamp !== file.stamp) {
         flag(true)
         throw Error('The PDF changed. Reload it before sending.')
       }
@@ -366,6 +468,7 @@ function Session({ ctx, owner, sid, scope, inbox }) {
           return r.path
         },
         (text) => host.composer.submit(sid, text),
+        file.signal,
       )
       save({ ...review, sent: true, rev: crypto.randomUUID() })
       say('Submitted to the composer. Check the chat.')
@@ -388,7 +491,7 @@ function Session({ ctx, owner, sid, scope, inbox }) {
     write(null)
     expand(true)
   }
-  const jump = (n, box) => navigate.current?.(n, box)
+  const jump = (n, box) => !invalid && navigate.current?.(n, box)
   const edit = (n) => {
     ask(0)
     write(n)
@@ -422,6 +525,11 @@ function Session({ ctx, owner, sid, scope, inbox }) {
           </>
         )}
       </div>
+      {loading && (
+        <div role="status" className="pad minor">
+          Checking PDF and preparing pages…
+        </div>
+      )}
       {err && (
         <div className="warn" role="status">
           {err}
@@ -446,50 +554,56 @@ function Session({ ctx, owner, sid, scope, inbox }) {
         />
       ) : (
         <>
-          <div className="row pad rule">
-            <button disabled={disabled || num <= 1} aria-label="Previous page" onClick={() => jump(num - 1)}>
-              ‹
-            </button>
-            <input
-              aria-label="Page"
-              key={num}
-              style={{ width: 48 }}
-              defaultValue={num}
-              onBlur={(e) => {
-                const n = Math.max(1, Math.min(file.doc.numPages, parseInt(e.target.value) || num))
-                e.target.value = n
-                if (n !== num) jump(n)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') e.target.blur()
-              }}
-              disabled={disabled}
-            />{' '}
-            / {file.doc.numPages}
-            <button
-              aria-label="Next page"
-              disabled={disabled || num === file.doc.numPages}
-              onClick={() => jump(num + 1)}
-            >
-              ›
-            </button>
-            <button aria-label="Zoom out" disabled={zoom <= 0.5} onClick={() => scale(zoom - 0.25)}>
-              −
-            </button>
-            <button title="Fit to width" onClick={() => scale(1)}>
-              {Math.round(zoom * 100)}%
-            </button>
-            <button aria-label="Zoom in" disabled={zoom >= 4} onClick={() => scale(zoom + 0.25)}>
-              +
-            </button>
-            <span className="grow" />
-            <button disabled={disabled} className={!area ? 'chosen' : ''} onClick={() => draw(false)}>
-              Text
-            </button>
-            <button disabled={disabled} className={area ? 'chosen' : ''} onClick={() => draw(true)}>
-              Area
-            </button>
-          </div>
+          {!invalid && (
+            <div className="row pad rule">
+              <button
+                disabled={disabled || num <= 1}
+                aria-label="Previous page"
+                onClick={() => jump(num - 1)}
+              >
+                ‹
+              </button>
+              <input
+                aria-label="Page"
+                key={num}
+                style={{ width: 48 }}
+                defaultValue={num}
+                onBlur={(e) => {
+                  const n = Math.max(1, Math.min(file.doc.numPages, parseInt(e.target.value) || num))
+                  e.target.value = n
+                  if (n !== num) jump(n)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.target.blur()
+                }}
+                disabled={disabled}
+              />{' '}
+              / {file.doc.numPages}
+              <button
+                aria-label="Next page"
+                disabled={disabled || num === file.doc.numPages}
+                onClick={() => jump(num + 1)}
+              >
+                ›
+              </button>
+              <button aria-label="Zoom out" disabled={zoom <= 0.5} onClick={() => scale(zoom - 0.25)}>
+                −
+              </button>
+              <button title="Fit to width" onClick={() => scale(1)}>
+                {Math.round(zoom * 100)}%
+              </button>
+              <button aria-label="Zoom in" disabled={zoom >= 4} onClick={() => scale(zoom + 0.25)}>
+                +
+              </button>
+              <span className="grow" />
+              <button disabled={disabled} className={!area ? 'chosen' : ''} onClick={() => draw(false)}>
+                Text
+              </button>
+              <button disabled={disabled} className={area ? 'chosen' : ''} onClick={() => draw(true)}>
+                Area
+              </button>
+            </div>
+          )}
           {watchError && (
             <div className="warn" role="status">
               {watchError}
@@ -500,21 +614,25 @@ function Session({ ctx, owner, sid, scope, inbox }) {
               A new PDF is available. Reload to view it. Your comments will stay with the previous version.
             </div>
           )}
-          <Page
-            key={file.key}
-            doc={file.doc}
-            num={num}
-            zoom={zoom}
-            area={area}
-            marks={marks}
-            firstRatio={file.firstRatio}
-            navigate={navigate}
-            onPage={go}
-            disabled={disabled}
-            select={(n) => edit({ ...n, id: review.next, comment: '' })}
-            edit={edit}
-            error={error}
-          />
+          {!invalid && (
+            <Page
+              key={file.key}
+              doc={file.doc}
+              num={num}
+              zoom={zoom}
+              area={area}
+              marks={marks}
+              firstRatio={file.firstRatio}
+              navigate={navigate}
+              onPage={go}
+              disabled={disabled}
+              select={(n) => edit({ ...n, id: review.next, comment: '' })}
+              edit={edit}
+              error={(message) => {
+                if (!file.signal.aborted) error(message)
+              }}
+            />
+          )}
           {draft ? (
             <div className="pad">
               <div className="cut">
@@ -639,7 +757,7 @@ function Session({ ctx, owner, sid, scope, inbox }) {
                 </span>
                 <button
                   className="primary"
-                  disabled={busy || loading || changed || !notes.length || review.sent}
+                  disabled={invalid || busy || loading || changed || !notes.length || review.sent}
                   onClick={send}
                 >
                   {review.sent ? 'Sent' : busy ? 'Chat busy' : 'Send to chat'}
@@ -771,6 +889,7 @@ export default {
   description: 'Annotate text and areas in a PDF, then send comments to the chat for LaTeX edits.',
   register(ctx) {
     const inbox = makeInbox()
+    ctx.onRequest?.('authorize', broker.answer)
     let close,
       url,
       disposed = false
